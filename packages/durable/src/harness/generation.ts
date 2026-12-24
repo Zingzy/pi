@@ -45,7 +45,7 @@ import {
 	salvageable,
 	type ToolSlot,
 } from "./live.ts";
-import { PartialChanges, type PartialMessage } from "./partial-changes.ts";
+import { PartialChanges } from "./partial-changes.ts";
 import { planSystemEntry, renderSections, replaySections } from "./prompt.ts";
 import { ensureProviderSessionId } from "./provider.ts";
 import { conversationTail } from "./run-ends.ts";
@@ -789,16 +789,15 @@ async function streamResponse(
 		pending = undefined;
 		if (partial === undefined || stopped) return;
 		inFlight = (async () => {
-			// Copy synchronously: the provider keeps mutating its partial. The changes since the last commit belong to it.
-			// `copyJson()` returns untyped JSON; a copy of a message is that message's JSON representation.
-			const message = copyJson(partial, { omitUndefinedProperties: true }) as PartialMessage;
-			const taken = changes.take(message);
+			// Copy synchronously inside `take()`: the provider keeps mutating its partial, while tracked and
+			// already-committed tool-call arguments avoid deep copying on the hot path (#12737).
+			const taken = changes.take(partial);
 			try {
 				await runtime.commit(
 					async (tx) => {
 						const live = await tx.doc(LiveDoc, runtime.conversationId);
 						live.generation ??= { attempt };
-						changes.commit(live.generation, message, taken);
+						changes.commit(live.generation, taken);
 						return undefined;
 					},
 					context,

@@ -1,5 +1,4 @@
 import { type Op, track } from "@earendil-works/chord/delta";
-import { copyJson } from "@earendil-works/chord/json";
 import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
@@ -8,7 +7,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import type { LiveState } from "../src/harness/live.ts";
-import { PartialChanges, type PartialMessage } from "../src/harness/partial-changes.ts";
+import { PartialChanges } from "../src/harness/partial-changes.ts";
 
 // #9265: partial commits reassigned the growing strings of a streamed answer, and Chord compared each one whole.
 
@@ -64,11 +63,9 @@ function setup() {
 		},
 		/** One partial commit, as the generation's throttle makes it; `fail` aborts it like a rejected commit. */
 		commit(fail = false) {
-			// As the generation copies it: `copyJson()` returns untyped JSON, here a message's JSON representation.
-			const message = copyJson(partial) as PartialMessage;
-			const taken = changes.take(message);
+			const taken = changes.take(partial);
 			const change = tracker.beginChange();
-			changes.commit(change.state.generation, message, taken);
+			changes.commit(change.state.generation, taken);
 			if (fail) {
 				change.abort();
 				changes.restore(taken);
@@ -211,5 +208,89 @@ describe("PartialChanges", () => {
 		stream.endBlocks();
 		stream.commit();
 		expect(stream.committed()).toEqual({ text: "replaced", arguments: { a: "final" } });
+	});
+
+	// #12737: partial flushes should not deep-copy or re-walk tracked or already-committed tool-call arguments.
+	it("skips walking tracked tool-call arguments during streaming flushes", () => {
+		const stream = setup();
+		stream.argument('{"path":"a.ts","content":"hello');
+		let reads = 0;
+		const wrap = (target: Record<string, unknown>): Record<string, unknown> =>
+			new Proxy(target, {
+				ownKeys(obj) {
+					reads++;
+					return Reflect.ownKeys(obj);
+				},
+				get(obj, prop, receiver) {
+					reads++;
+					return Reflect.get(obj, prop, receiver);
+				},
+			});
+		(stream.partial.content[1] as { arguments: Record<string, unknown> }).arguments = wrap(
+			(stream.partial.content[1] as { arguments: Record<string, unknown> }).arguments,
+		);
+		stream.commit();
+		stream.argument(" world");
+		(stream.partial.content[1] as { arguments: Record<string, unknown> }).arguments = wrap(
+			(stream.partial.content[1] as { arguments: Record<string, unknown> }).arguments,
+		);
+		stream.commit();
+		expect(reads).toBe(0);
+		expect(stream.committed().arguments).toEqual({ path: "a.ts", content: "hello world" });
+	});
+
+	// #12737: finished tool calls whose arguments reference is unchanged should not be re-copied or re-walked on later flushes.
+	it("skips walking finished tool-call arguments while later blocks stream, and recovers on reset", () => {
+		const stream = setup();
+		stream.argument('{"a":1,"nested":{"b":"two"}}');
+		stream.endBlocks();
+		const finalArgs = { a: 1, nested: { b: "two" } };
+		let reads = 0;
+		const trackedFinalArgs = new Proxy(finalArgs, {
+			ownKeys(obj) {
+				reads++;
+				return Reflect.ownKeys(obj);
+			},
+			get(obj, prop, receiver) {
+				reads++;
+				return Reflect.get(obj, prop, receiver);
+			},
+		});
+		stream.partial.content[1] = { type: "toolCall", id: "c1", name: "write", arguments: trackedFinalArgs };
+		// First commit after toolcall_end copies the final arguments once.
+		stream.commit();
+		const afterFirstCommit = reads;
+		expect(afterFirstCommit).toBeGreaterThan(0);
+
+		// Subsequent flushes while another block streams should not touch the finished tool call's arguments.
+		stream.text(" follow-up");
+		stream.commit();
+		stream.text(" more");
+		stream.commit();
+		expect(reads).toBe(afterFirstCommit);
+		expect(stream.committed().arguments).toEqual({ a: 1, nested: { b: "two" } });
+
+		// If another writer resets generation.message, the finished tool call's arguments are lazily copied back.
+		const reset = stream.tracker.beginChange();
+		reset.state.generation = { attempt: 1 };
+		stream.tracker.adopt(reset.prepare());
+		stream.text(" after-reset");
+		stream.commit();
+		expect(reads).toBeGreaterThan(afterFirstCommit);
+		expect(stream.committed().arguments).toEqual({ a: 1, nested: { b: "two" } });
+	});
+
+	// #12737: a failed first commit should keep the tool call on incremental delta tracking rather than falling back.
+	it("keeps incremental tracking after a failed first commit for a tool call", () => {
+		const stream = setup();
+		stream.commit();
+		stream.argument('{"a":"x');
+		stream.commit(true);
+		stream.argument('y"');
+		stream.commit();
+		stream.argument(',"b":"z"}');
+		stream.commit();
+		expect(stream.ops.at(-1)).toEqual([["s", ["generation", "message", "content", 1, "arguments", "b"], "z"]]);
+		expect(stream.committed().arguments).toEqual({ a: "xy", b: "z" });
 	});
 });

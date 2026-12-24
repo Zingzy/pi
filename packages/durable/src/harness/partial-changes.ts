@@ -1,7 +1,7 @@
 // What a streamed answer changed in its partial message between two partial commits, so a commit costs the new text.
 
 import { appendText, type Draft } from "@earendil-works/chord/delta";
-import type { JsonRepresentation, JsonValue } from "@earendil-works/chord/json";
+import { copyJson, type JsonRepresentation, type JsonValue } from "@earendil-works/chord/json";
 import type { AssistantMessage, AssistantMessageEvent, ToolCall } from "@earendil-works/pi-ai";
 import { type JsonChange, StreamingJsonParser } from "@earendil-works/pi-ai/utils/streaming-json";
 import { type AssignPlan, assignJson } from "./json.ts";
@@ -15,12 +15,29 @@ export type PartialMessage = JsonRepresentation<AssistantMessage>;
 /** Committed arguments of a streamed tool call. */
 type Arguments = JsonRepresentation<ToolCall>["arguments"];
 
-/** What one partial commit writes besides the partial message itself; from `PartialChanges.take()`. */
+type TrackedToolCallCommit = {
+	readonly changes: readonly JsonChange[];
+	readonly rawArguments: unknown;
+	readonly wasCommitted: boolean;
+};
+
+type CommittedArgumentsUpdate = {
+	readonly previous: unknown;
+	readonly current: unknown;
+};
+
+/** What one partial commit writes to `generation.message`; from `PartialChanges.take()`. */
 export type PartialCommit = {
+	/** Copy of the partial message, with tracked or already-committed tool-call arguments left empty. */
+	readonly message: PartialMessage;
 	/** The plan `assignJson()` writes the message with: text appends, and the arguments it leaves to `changes`. */
 	readonly plan: AssignPlan;
-	/** Each tracked tool call by content index: its argument changes since the last commit, in order, and its snapshot. */
-	readonly toolCalls: ReadonlyMap<number, { readonly changes: readonly JsonChange[]; readonly snapshot: Arguments }>;
+	/** Each tracked tool call by content index: its argument changes since the last commit, raw arguments, and prior state. */
+	readonly toolCalls: ReadonlyMap<number, TrackedToolCallCommit>;
+	/** Finished tool calls whose arguments reference matched the last committed one, kept raw for reset fallback. */
+	readonly finishedToolCalls: ReadonlyMap<number, unknown>;
+	/** Finished tool calls whose arguments were freshly copied in this commit, with their prior committed reference. */
+	readonly newlyCommitted: ReadonlyMap<number, CommittedArgumentsUpdate>;
 };
 
 /** What a tracked tool call changed since the last commit, and whether any commit took its changes yet. */
@@ -35,13 +52,15 @@ type ToolCallState = { readonly parser: StreamingJsonParser; changes: JsonChange
  *   plus the deltas has the new string's length, and compares otherwise. A block's `*_end` event drops them, because
  *   providers may replace the text when a block ends.
  * - Tool-call arguments: a `StreamingJsonParser` per call, fed with the raw argument text of each `toolcall_delta`,
- *   reports what each piece changed. The commit applies those changes to the committed arguments in order and leaves
- *   the arguments out of the message assignment, so the committed arguments are exactly the parsed text so far.
- *   `toolcall_end` ends the tracking; the call's last commit assigns its final arguments.
+ *   reports what each piece changed. `take()` skips copying tracked arguments (and already-committed finished arguments
+ *   whose object reference is unchanged), keeping only a raw reference for the rare reset fallback. The commit applies
+ *   the incremental changes in order and leaves those arguments out of `assignJson()`. `toolcall_end` ends tracking;
+ *   the next commit assigns the final arguments once and records their reference.
  */
 export class PartialChanges {
 	#text = new Map<number, { readonly field: "text" | "thinking"; text: string }>();
 	readonly #toolCalls = new Map<number, ToolCallState>();
+	readonly #committedArguments = new Map<number, unknown>();
 
 	/** Record what `event` changed. */
 	observe(event: AssistantMessageEvent): void {
@@ -55,6 +74,7 @@ export class PartialChanges {
 				return;
 			}
 			case "toolcall_start":
+				this.#committedArguments.delete(event.contentIndex);
 				this.#toolCalls.set(event.contentIndex, {
 					parser: new StreamingJsonParser(),
 					changes: [],
@@ -85,56 +105,96 @@ export class PartialChanges {
 	}
 
 	/**
-	 * Take what changed since the last call, for a commit of `message`, a copy of the partial. Clears the arguments of
-	 * tracked tool calls in `message`: the commit writes them from the changes. Call `restore()` if the commit fails.
+	 * Copy `partial` synchronously and take what changed since the last call, skipping deep copies of tracked tool-call
+	 * arguments and already-committed finished tool-call arguments. Call `restore()` if the commit fails.
 	 */
-	take(message: PartialMessage): PartialCommit {
+	take(partial: AssistantMessage): PartialCommit {
 		const blocks = new Map<string | number, AssignPlan>();
 		for (const [index, { field, text }] of this.#text) {
 			blocks.set(index, { kind: "fields", fields: new Map([[field, { kind: "append", text }]]) });
 		}
 		this.#text = new Map();
-		const toolCalls = new Map<number, { readonly changes: readonly JsonChange[]; readonly snapshot: Arguments }>();
-		for (const [index, call] of this.#toolCalls) {
-			const block = message.content[index];
-			// A tracked call is the tool call its `toolcall_start` named; the narrowing only tells TypeScript.
-			if (block?.type !== "toolCall") continue;
-			toolCalls.set(index, { changes: call.changes, snapshot: block.arguments });
-			block.arguments = {};
-			blocks.set(index, { kind: "fields", fields: new Map([["arguments", { kind: "keep" }]]) });
-			call.changes = [];
+
+		const toolCalls = new Map<number, TrackedToolCallCommit>();
+		const finishedToolCalls = new Map<number, unknown>();
+		const newlyCommitted = new Map<number, CommittedArgumentsUpdate>();
+
+		const { content, ...rest } = partial;
+		// `copyJson()` returns untyped JSON; a copy of a message is that message's JSON representation.
+		const message = copyJson(rest, { omitUndefinedProperties: true }) as PartialMessage;
+		const copiedContent: PartialMessage["content"] = [];
+
+		for (let index = 0; index < content.length; index++) {
+			const block = content[index]!;
+			if (block.type === "toolCall") {
+				const call = this.#toolCalls.get(index);
+				if (call !== undefined) {
+					const { arguments: rawArguments, ...blockRest } = block;
+					const copied = copyJson(blockRest, { omitUndefinedProperties: true }) as JsonRepresentation<ToolCall>;
+					copied.arguments = {};
+					copiedContent.push(copied);
+					toolCalls.set(index, { changes: call.changes, rawArguments, wasCommitted: call.committed });
+					blocks.set(index, { kind: "fields", fields: new Map([["arguments", { kind: "keep" }]]) });
+					call.changes = [];
+					continue;
+				}
+				const committedRef = this.#committedArguments.get(index);
+				if (committedRef !== undefined && committedRef === block.arguments) {
+					const { arguments: rawArguments, ...blockRest } = block;
+					const copied = copyJson(blockRest, { omitUndefinedProperties: true }) as JsonRepresentation<ToolCall>;
+					copied.arguments = {};
+					copiedContent.push(copied);
+					finishedToolCalls.set(index, rawArguments);
+					blocks.set(index, { kind: "fields", fields: new Map([["arguments", { kind: "keep" }]]) });
+					continue;
+				}
+				newlyCommitted.set(index, { previous: committedRef, current: block.arguments });
+			}
+			copiedContent.push(copyJson(block, { omitUndefinedProperties: true }) as PartialMessage["content"][number]);
 		}
+		message.content = copiedContent;
+
 		return {
+			message,
 			plan: { kind: "fields", fields: new Map([["content", { kind: "fields", fields: blocks }]]) },
 			toolCalls,
+			finishedToolCalls,
+			newlyCommitted,
 		};
 	}
 
 	/**
-	 * Write `message` with what `commit` took into `generation.message`: the message leaf by leaf with the plan, then the
-	 * argument changes. A tracked call whose block is new here gets its arguments from its changes, which then start at
-	 * its first piece; when the committed message lost a call whose changes were already committed (another writer reset
-	 * it), the call falls back to its snapshot from now on.
+	 * Write `commit.message` with what `commit` took into `generation.message`: the message leaf by leaf with the plan,
+	 * then the argument changes. A tracked call whose block is new here gets its arguments from its changes, which then
+	 * start at its first piece; when the committed message lost a call whose changes were already committed (another
+	 * writer reset it), the call falls back to lazily copying its raw arguments from now on.
 	 */
-	commit(
-		generation: Draft<NonNullable<LiveState["generation"]>>,
-		message: PartialMessage,
-		commit: PartialCommit,
-	): void {
+	commit(generation: Draft<NonNullable<LiveState["generation"]>>, commit: PartialCommit): void {
+		const { message } = commit;
 		const committedBlocks = generation.message?.content.length ?? 0;
 		const apply: [number, readonly JsonChange[]][] = [];
-		for (const [index, { changes, snapshot }] of commit.toolCalls) {
+		for (const [index, { changes, rawArguments }] of commit.toolCalls) {
 			const call = this.#toolCalls.get(index);
 			if (call === undefined) continue;
 			const block = message.content[index];
 			if (index >= committedBlocks && call.committed && block?.type === "toolCall") {
-				// The earlier changes are not in the committed message: commit the snapshot and stop tracking the call.
+				// The earlier changes are not in the committed message: copy the raw arguments and stop tracking the call.
 				this.#toolCalls.delete(index);
-				block.arguments = snapshot;
+				block.arguments = copyJson(rawArguments, { omitUndefinedProperties: true }) as Arguments;
 				continue;
 			}
 			call.committed = true;
 			apply.push([index, changes]);
+		}
+		for (const [index, rawArguments] of commit.finishedToolCalls) {
+			const block = message.content[index];
+			if (index >= committedBlocks && block?.type === "toolCall") {
+				// Another writer reset the committed message: materialize the finished arguments and re-push the block.
+				block.arguments = copyJson(rawArguments, { omitUndefinedProperties: true }) as Arguments;
+			}
+		}
+		for (const [index, { current }] of commit.newlyCommitted) {
+			this.#committedArguments.set(index, current);
 		}
 		assignJson(generation, "message", message, commit.plan);
 		const content = generation.message?.content ?? [];
@@ -147,9 +207,16 @@ export class PartialChanges {
 
 	/** Put back what a failed commit took, so the next commit applies it first. */
 	restore(commit: PartialCommit): void {
-		for (const [index, { changes }] of commit.toolCalls) {
+		for (const [index, { changes, wasCommitted }] of commit.toolCalls) {
 			const call = this.#toolCalls.get(index);
-			if (call !== undefined) call.changes = [...changes, ...call.changes];
+			if (call !== undefined) {
+				call.changes = [...changes, ...call.changes];
+				call.committed = wasCommitted;
+			}
+		}
+		for (const [index, { previous }] of commit.newlyCommitted) {
+			if (previous === undefined) this.#committedArguments.delete(index);
+			else this.#committedArguments.set(index, previous);
 		}
 	}
 }
