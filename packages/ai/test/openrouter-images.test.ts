@@ -151,4 +151,31 @@ describe("openrouter-images", () => {
 		expect(missingMediaType.output).toEqual([]);
 		expect(missingMediaType.errorMessage).toBe("Provider returned an image without a media type");
 	});
+
+	it("preserves metadata.provider_name and metadata.raw on HTTP 200 JSON error bodies", async () => {
+		const output = await generateImages(
+			fluxModel,
+			{ input: [{ type: "text", text: "A compass" }] },
+			{
+				apiKey: "test",
+				fetch: vi.fn<typeof fetch>().mockResolvedValue(
+					new Response(
+						JSON.stringify({
+							error: {
+								message: "Provider returned error",
+								code: 502,
+								metadata: { provider_name: "DeepInfra", raw: "upstream 502 bad gateway" },
+							},
+						}),
+						{
+							status: 200,
+							headers: { "content-type": "application/json" },
+						},
+					),
+				),
+			},
+		);
+		expect(output.stopReason).toBe("error");
+		expect(output.errorMessage).toBe("Provider returned error (provider: DeepInfra)\nupstream 502 bad gateway");
+	});
 });

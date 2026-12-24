@@ -147,18 +147,25 @@ function isPlainNonEmptyObject(value: unknown): boolean {
 
 /**
  * Compose a display string from a normalized error. When the message already
- * carries the body (Anthropic / `@google/genai` happy path) or no body/status
- * was extracted, the message is returned unchanged. Otherwise the status and
- * body are surfaced, with an optional provider prefix.
+ * carries the body (Anthropic / `@google/genai` happy path) or no body was
+ * extracted, the message is returned unchanged. When a parsed body is present
+ * without an HTTP status (for example an OpenAI SDK mid-stream SSE `APIError`
+ * thrown on an HTTP 200 stream), the body is still surfaced so fields such as
+ * `code` and `metadata.provider_name` are not dropped.
  *
- * - no prefix: `"<status>: <body>"`
- * - prefix:    `"<prefix> (<status>): <body>"`
+ * - status + no prefix: `"<status>: <body>"`
+ * - status + prefix:    `"<prefix> (<status>): <body>"`
+ * - no status + prefix: `"<prefix>: <body>"`
+ * - no status, no prefix: `"<body>"`
  */
 export function formatProviderError(norm: NormalizedProviderError, prefix?: string): string {
-	if (norm.messageCarriesBody || norm.status === undefined || norm.body === undefined) {
+	if (norm.messageCarriesBody || norm.body === undefined) {
 		return prefix !== undefined && norm.status !== undefined
 			? `${prefix} (${norm.status}): ${norm.message}`
 			: norm.message;
+	}
+	if (norm.status === undefined) {
+		return prefix !== undefined ? `${prefix}: ${norm.body}` : norm.body;
 	}
 	return prefix !== undefined ? `${prefix} (${norm.status}): ${norm.body}` : `${norm.status}: ${norm.body}`;
 }

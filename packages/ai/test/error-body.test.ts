@@ -234,6 +234,29 @@ describe("formatProviderError", () => {
 
 		expect(formatProviderError(norm)).toBe('{"reason":"boom"}');
 	});
+
+	it("surfaces the parsed body when an SDK stream error has no HTTP status", () => {
+		// OpenAI SDK throws APIError(undefined, data.error, ...) for mid-stream HTTP 200 SSE errors.
+		const error = Object.assign(new Error("Provider returned error"), {
+			status: undefined,
+			error: {
+				message: "Provider returned error",
+				code: 502,
+				metadata: { raw: "upstream 502 bad gateway", provider_name: "DeepInfra" },
+			},
+		});
+
+		const norm = normalizeProviderError(error);
+
+		expect(norm.status).toBeUndefined();
+		expect(norm.messageCarriesBody).toBe(false);
+		expect(formatProviderError(norm)).toBe(
+			'{"message":"Provider returned error","code":502,"metadata":{"raw":"upstream 502 bad gateway","provider_name":"DeepInfra"}}',
+		);
+		expect(formatProviderError(norm, "OpenAI API error")).toBe(
+			'OpenAI API error: {"message":"Provider returned error","code":502,"metadata":{"raw":"upstream 502 bad gateway","provider_name":"DeepInfra"}}',
+		);
+	});
 });
 
 // #9265

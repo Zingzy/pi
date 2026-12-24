@@ -15,13 +15,24 @@ export function finiteNonNegative(value: unknown): number {
 
 export function parseOpenRouterError(value: unknown): string | undefined {
 	if (!isRecord(value)) return undefined;
-	if (typeof value.message === "string" && value.message.trim().length > 0) {
-		return value.message.trim();
-	}
-	if ((typeof value.code === "string" || typeof value.code === "number") && String(value.code).trim().length > 0) {
-		return `Provider error (${String(value.code).trim()})`;
-	}
-	return undefined;
+	const base =
+		typeof value.message === "string" && value.message.trim().length > 0
+			? value.message.trim()
+			: (typeof value.code === "string" || typeof value.code === "number") && String(value.code).trim().length > 0
+				? `Provider error (${String(value.code).trim()})`
+				: undefined;
+	if (base === undefined) return undefined;
+	const metadata = isRecord(value.metadata) ? value.metadata : undefined;
+	const providerName =
+		typeof metadata?.provider_name === "string" && metadata.provider_name.trim().length > 0
+			? metadata.provider_name.trim()
+			: undefined;
+	const raw =
+		typeof metadata?.raw === "string" && metadata.raw.trim().length > 0 && !base.includes(metadata.raw.trim())
+			? metadata.raw.trim()
+			: undefined;
+	const withProvider = providerName && !base.includes(providerName) ? `${base} (provider: ${providerName})` : base;
+	return raw ? `${withProvider}\n${raw}` : withProvider;
 }
 
 export function parseDataUrl(value: string): ImageContent | undefined {
