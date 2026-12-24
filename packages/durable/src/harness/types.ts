@@ -1361,12 +1361,18 @@ export interface ToolHooks {
 	): HookResult<ToolExecutionResult>;
 }
 
+/** One model request's spend reported by a `beforeCompact` hook so `pi.usage` accounts for it. */
+export type CompactionUsage = {
+	readonly model: ModelRef;
+	readonly usage: Usage;
+};
+
 /** Hooks of the built-in compaction task. */
 export interface CompactionHooks {
 	/**
 	 * After range selection, before summarizing; the first decision wins. `entries` are the active entries the summary
 	 * replaces, the head marker first, and `messages` their model context, the summarizer's source; `firstKept` is the
-	 * first entry kept verbatim.
+	 * first entry kept verbatim. Optional `usage` entries are recorded in `pi.usage` in the same commit.
 	 */
 	beforeCompact(
 		compaction: {
@@ -1378,5 +1384,8 @@ export interface CompactionHooks {
 		},
 		api: HookApi,
 		context: Context,
-	): HookResult<{ readonly kind: "decline" } | { readonly kind: "summary"; readonly summary: string }>;
+	): HookResult<
+		| { readonly kind: "decline"; readonly usage?: readonly CompactionUsage[] }
+		| { readonly kind: "summary"; readonly summary: string; readonly usage?: readonly CompactionUsage[] }
+	>;
 }

@@ -34,6 +34,7 @@ import type {
 	CompactionReason,
 	CompactionResult,
 	CompactionSettings,
+	CompactionUsage,
 	ContextView,
 	ConversationStreamOptions,
 	ModelRef,
@@ -139,14 +140,14 @@ export const CompactionTask = defineTask<CompactionInput, CompactionCheckpoint, 
 				...(instructions === undefined ? {} : { instructions }),
 			};
 			let decision:
-				| { readonly kind: "decline" }
-				| { readonly kind: "summary"; readonly summary: string }
+				| { readonly kind: "decline"; readonly usage?: readonly CompactionUsage[] }
+				| { readonly kind: "summary"; readonly summary: string; readonly usage?: readonly CompactionUsage[] }
 				| undefined;
 			await runtime.hooks.each("beforeCompact", async (hook) => {
 				if (decision === undefined) decision = await hook(compaction, runtime, context);
 			});
-			if (decision?.kind === "decline") return complete(runtime, context);
-			if (decision?.kind === "summary") return place(runtime, firstKept, decision.summary, context);
+			if (decision?.kind === "decline") return complete(runtime, context, decision.usage);
+			if (decision?.kind === "summary") return place(runtime, firstKept, decision.summary, context, decision.usage);
 			const request: SummaryRequest = {
 				attempt: 1,
 				model: ref,
@@ -440,13 +441,30 @@ function truncate(text: string, maxChars: number): string {
 	return `${text.slice(0, maxChars)}\n\n[... ${text.length - maxChars} more characters truncated]`;
 }
 
+/** Record spend reported by a `beforeCompact` hook into the conversation's `pi.usage` ledger. */
+async function recordHookUsage(
+	tx: Tx,
+	conversationId: ConversationId,
+	usages: readonly CompactionUsage[] | undefined,
+): Promise<void> {
+	if (usages === undefined) return;
+	for (const entry of usages) {
+		await recordUsage(tx, conversationId, "models", `${entry.model.provider}/${entry.model.modelId}`, entry.usage);
+	}
+}
+
 /** Place a summary supplied by a hook in its own commit. */
-async function place(runtime: Runtime, firstKept: EntryId, summary: string, context: Context): Promise<void> {
-	await runtime.commit(
-		async (tx, current) =>
-			placeSummary(tx, runtime, current, await tx.doc(LiveDoc, runtime.conversationId), firstKept, summary),
-		context,
-	);
+async function place(
+	runtime: Runtime,
+	firstKept: EntryId,
+	summary: string,
+	context: Context,
+	usages?: readonly CompactionUsage[],
+): Promise<void> {
+	await runtime.commit(async (tx, current) => {
+		await recordHookUsage(tx, runtime.conversationId, usages);
+		return placeSummary(tx, runtime, current, await tx.doc(LiveDoc, runtime.conversationId), firstKept, summary);
+	}, context);
 }
 
 /**
@@ -490,8 +508,9 @@ async function placeSummary(
 }
 
 /** Remove the status and complete without a summary. */
-async function complete(runtime: Runtime, context: Context): Promise<void> {
+async function complete(runtime: Runtime, context: Context, usages?: readonly CompactionUsage[]): Promise<void> {
 	await runtime.commit(async (tx) => {
+		await recordHookUsage(tx, runtime.conversationId, usages);
 		removeCompactionStatus(await tx.doc(LiveDoc, runtime.conversationId), runtime.taskId);
 		return { status: "terminal", outcome: { status: "completed", result: {} } };
 	}, context);

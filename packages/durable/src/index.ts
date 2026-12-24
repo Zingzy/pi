@@ -85,6 +85,7 @@ export type {
 	CompactionReason,
 	CompactionResult,
 	CompactionSettings,
+	CompactionUsage,
 	ContextView,
 	Conversation,
 	ConversationAbortOptions,

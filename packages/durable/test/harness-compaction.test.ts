@@ -891,6 +891,49 @@ describe("compaction outcomes", () => {
 		}
 	});
 
+	it("records usage reported by beforeCompact on summary and decline decisions", async () => {
+		const sampleUsage = (input: number, output: number, totalCost: number) => ({
+			input,
+			output,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: input + output,
+			cost: { input: totalCost / 2, output: totalCost / 2, cacheRead: 0, cacheWrite: 0, total: totalCost },
+		});
+		const model = { provider: "custom", modelId: "summarizer-1" };
+
+		for (const kind of ["summary", "decline"] as const) {
+			const chat = await open();
+			addHooks(chat.setup.registry, CompactionTask, {
+				beforeCompact: () =>
+					kind === "summary"
+						? {
+								kind: "summary",
+								summary: "HOOK",
+								usage: [
+									{ model, usage: sampleUsage(120, 30, 0.02) },
+									{ model, usage: sampleUsage(80, 20, 0.01) },
+								],
+							}
+						: {
+								kind: "decline",
+								usage: [{ model, usage: sampleUsage(50, 10, 0.005) }],
+							},
+			});
+			await history(chat);
+			expect((await result(chat, await chat.root.compact(undefined, context))).status).toBe("completed");
+			const recorded = (await chat.harness.snapshot(UsageDoc, chat.root.id, context))!.models["custom/summarizer-1"];
+			if (kind === "summary") {
+				expect(recorded).toMatchObject({ input: 200, output: 50, totalTokens: 250 });
+				expect(recorded?.cost.total).toBeCloseTo(0.03);
+			} else {
+				expect(recorded).toMatchObject({ input: 50, output: 10, totalTokens: 60 });
+				expect(recorded?.cost.total).toBeCloseTo(0.005);
+			}
+			await chat.harness.close(context);
+		}
+	});
+
 	// #13546: a cap at 0.8 * reserveTokens left too little room for thinking at high levels.
 	it("sets no maxTokens and sends no tools", async () => {
 		const chat = await open();
